@@ -351,8 +351,7 @@ Cobertura dos testes:
 - **Flexível** — modelo configurável (`tiny` a `large-v3`); o modelo `base` (~150 MB) é o padrão por ser um bom equilíbrio entre velocidade e qualidade.
 
 **Alternativas consideradas:**
-- **Deepgram / AssemblyAI** — alta qualidade e streaming em tempo real, mas exigem API key paga e dependência de serviço externo. Ruim para um protótipo que precisa rodar 100% local.
-- **Whisper original (openai-whisper)** — funciona, mas é significativamente mais lento e usa mais memória que o faster-whisper para a mesma qualidade.
+- **Whisper original (openai-whisper)** — funciona, mas é significativamente mais lento e usa mais memória que o faster-whisper.
 
 ---
 
@@ -361,13 +360,10 @@ Cobertura dos testes:
 **Escolha:** `claude-sonnet-4-6` via SDK oficial da Anthropic
 
 **Por quê:**
-- **Qualidade de sumarização** — Claude tem excelente desempenho em tarefas de compreensão e síntese de texto em português.
-- **SDK simples** — a chamada síncrona do SDK encaixa naturalmente em BackgroundTasks do FastAPI (que rodam em threadpool).
+- **Qualidade de sumarização** — Claude tem excelente desempenho em tarefas de compreensão e síntese de texto em português. E eu ja tenho familiaridade de uso da API Key.
 - **Prompt estruturado** — o modelo segue consistentemente o formato de saída (Tema / Pontos-chave / Conclusões) sem precisar de few-shot examples.
 
 **Alternativas consideradas:**
-- **OpenAI GPT-4o** — qualidade similar, mas a Anthropic foi escolhida por familiaridade com o SDK e qualidade em português.
-- **Gemini** — boa opção com contexto longo, mas sem vantagem clara para este caso específico.
 - **Modelo local (Ollama/LLaMA)** — eliminaria a necessidade de API key, mas a qualidade de sumarização em português é inferior e o setup é mais complexo.
 
 **Graceful degradation:** Se `ANTHROPIC_API_KEY` não estiver configurada, o sistema completa a transcrição com `status=completed` e `summary` indica que a API key está ausente — sem travar o fluxo.
@@ -392,7 +388,7 @@ Cobertura dos testes:
 
 ### Ferramentas de IA usadas no desenvolvimento
 
-- **Claude (Anthropic)** — assistiu no planejamento da arquitetura, geração de código, revisão de edge cases (stuck rows na reinicialização, thread safety do WhisperModel) e redação desta documentação.
+- **Claude (Anthropic)** — ajudou no planejamento da arquitetura, geração de código, revisão de edge cases e redação desta documentação.
 
 ---
 
@@ -409,6 +405,48 @@ Cobertura dos testes:
 
 ---
 
+## Diarização de Falantes (Speaker Diarization)
+
+Diarização é o processo de responder à pergunta **"quem falou quando?"** — ou seja, detectar automaticamente onde cada pessoa começa e para de falar, e associar cada trecho a um falante distinto (Falante 1, Falante 2, etc.).
+
+### Como funciona a detecção de início e fim de fala
+
+O ponto de partida é a **detecção de atividade de voz** (VAD — *Voice Activity Detection*). O áudio bruto é dividido em janelas de tempo curtas (tipicamente 10–30ms) e cada janela recebe um score de probabilidade de conter fala. Janelas contíguas com score acima de um limiar formam um segmento de fala; pausas longas o suficiente entre segmentos indicam que o falante parou. O faster-whisper já aplica VAD internamente (via `silero-vad`) para filtrar silêncio — é por isso que o campo `no_speech_prob` existe em cada segmento da resposta da API.
+
+### Como identificar quem é cada falante
+
+Depois de saber *onde* há fala, o desafio é saber *de quem* é cada trecho. A abordagem padrão usa **embeddings de voz**: cada segmento de áudio é convertido em um vetor numérico que representa as características acústicas da voz daquele falante (timbre, frequência fundamental, padrões espectrais). Vetores de um mesmo falante ficam próximos no espaço; vetores de falantes diferentes ficam distantes. Um algoritmo de clustering (geralmente agrupamento espectral ou agrupamento aglomerativo) então agrupa os segmentos por similaridade e rotula cada grupo como "Falante 1", "Falante 2", etc.
+
+```
+Áudio bruto
+    │
+    ▼
+VAD (silero-vad / webrtcvad)
+    │  detecta inícios e fins de fala
+    ▼
+Extração de embeddings de voz (ex: ECAPA-TDNN, wespeaker)
+    │  vetor de ~192 dimensões por segmento
+    ▼
+Clustering (agrupamento espectral)
+    │  agrupa segmentos do mesmo falante
+    ▼
+Resultado: [00:00–00:04] Falante 1: "Bom dia a todos."
+           [00:04–00:09] Falante 2: "Obrigado, podemos começar?"
+```
+
+### O que eu implementaria
+
+A biblioteca **pyannote-audio** é a referência open-source para diarização. Ela combina VAD, extração de embeddings e clustering em um pipeline único, e se integra bem com faster-whisper: primeiro o pyannote segmenta e rotula os falantes no áudio, depois o Whisper transcreve cada segmento já sabendo a qual falante pertence. O resultado seria uma transcrição no formato:
+
+```
+[00:00 → 00:04] Falante 1: Bom dia a todos.
+[00:04 → 00:09] Falante 2: Obrigado, podemos começar?
+[00:09 → 00:18] Falante 1: Claro. O tema de hoje é os resultados do trimestre.
+```
+
+O principal trade-off é que pyannote exige uma chave de acesso do HuggingFace Hub (os modelos são gratuitos mas com licença de uso) e aumenta o tempo de processamento, pois roda um modelo adicional antes do Whisper. Para um protótipo local isso é aceitável; para produção, serviços como **Deepgram** ou **AssemblyAI** oferecem diarização via API com latência menor.
+
+
 ## Trade-offs e próximos passos
 
 ### Trade-offs feitos
@@ -422,13 +460,9 @@ SQLite serializa writes — não é ideal para alta concorrência. Para um prot�
 **Modelo Whisper `base` como padrão**
 Balanceia velocidade e qualidade. Para áudios em português com sotaque regional, `small` ou `medium` dariam resultados melhores. O usuário pode configurar via `WHISPER_MODEL`.
 
-**Thread lock no WhisperModel**
-O modelo não é documentado como thread-safe, então um `threading.Lock` serializa chamadas concorrentes. Isso significa que duas transcrições simultâneas processam sequencialmente. Para produção, múltiplos workers ou um pool de modelos seria necessário.
-
 ### O que faria diferente com mais tempo
 
-1. **Streaming via SSE** — transmitir segmentos conforme o Whisper os gera, em vez de esperar o áudio completo.
-2. **Diarização (speaker diarization)** — identificar múltiplos falantes com `pyannote-audio` ou WhisperX.
-3. **Fila assíncrona** — Celery + Redis para processamento distribuído e retry automático em falhas.
-4. **Testes de integração** — testes end-to-end com um arquivo `.wav` real e o modelo Whisper carregado, em vez de apenas mocks.
-5. **Rate limiting** — proteger os endpoints de upload contra abuso.
+1. **Diarização (speaker diarization)** — identificar múltiplos falantes com `pyannote-audio` ou WhisperX.
+2. **Fila assíncrona** — Celery + Redis para processamento distribuído e retry automático em falhas.
+3. **Testes de integração** — testes end-to-end com um arquivo `.wav` real e o modelo Whisper carregado, em vez de apenas mocks.
+4. **Rate limiting** — proteger os endpoints de upload contra abuso.
