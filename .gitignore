@@ -1,0 +1,36 @@
+# Environment
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+*.egg
+
+# Data & uploads (generated at runtime)
+data/
+uploads/
+*.db
+*.db-journal
+
+# Test artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+test_transcriptions.db
+/tmp/test_transcription_uploads/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Whisper model cache (downloaded automatically)
+# ~/.cache/huggingface/ — outside this repo, so not needed here
